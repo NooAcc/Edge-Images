@@ -13,6 +13,7 @@ import (
 	"edge-image/internal/allowlist"
 	"edge-image/internal/cache"
 	"edge-image/internal/fetcher"
+	"edge-image/internal/limiter"
 	"edge-image/internal/nsfw"
 	"edge-image/internal/params"
 )
@@ -49,7 +50,7 @@ func newBatchEnv(t *testing.T, classifier nsfw.Classifier) *batchEnv {
 	}))
 	t.Cleanup(srv.Close)
 
-	h := NewBatchHandler(testConfig(), allowlist.NewFromEnv(), c, fetcher.New(testLogger()), classifier, testLogger())
+	h := NewBatchHandler(testConfig(), allowlist.NewFromEnv(), c, fetcher.New(testLogger()), classifier, limiter.New(0), testLogger())
 	return &batchEnv{
 		handler:   h,
 		cache:     c,
@@ -303,7 +304,7 @@ func TestBatchBase64BypassesAllowlist(t *testing.T) {
 	}
 	t.Cleanup(c.Close)
 
-	h := NewBatchHandler(testConfig(), allowlist.NewFromEnv(), c, fetcher.New(testLogger()), nil, testLogger())
+	h := NewBatchHandler(testConfig(), allowlist.NewFromEnv(), c, fetcher.New(testLogger()), nil, limiter.New(0), testLogger())
 	env := &batchEnv{handler: h, cache: c, hits: &atomic.Int64{}}
 
 	resp := env.do(t, []batchRequestItem{

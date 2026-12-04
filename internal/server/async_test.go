@@ -14,6 +14,7 @@ import (
 	"edge-image/internal/allowlist"
 	"edge-image/internal/cache"
 	"edge-image/internal/fetcher"
+	"edge-image/internal/limiter"
 )
 
 func TestAsyncBatchNSFW(t *testing.T) {
@@ -44,7 +45,7 @@ func TestAsyncBatchNSFW(t *testing.T) {
 	}))
 	defer callback.Close()
 
-	h := NewAsyncBatchHandler(testConfig(), allowlist.NewFromEnv(), c, fetcher.New(testLogger()), fake, testLogger())
+	h := NewAsyncBatchHandler(testConfig(), allowlist.NewFromEnv(), c, fetcher.New(testLogger()), fake, limiter.New(0), testLogger())
 	items := []batchRequestItem{
 		{UUID: "a", URL: src.URL + "/img.png", Params: nsfwParams()},
 	}
@@ -100,7 +101,7 @@ func TestAsyncBatchBase64(t *testing.T) {
 	defer callback.Close()
 
 	fake := &fakeClassifier{preds: testPreds()}
-	h := NewAsyncBatchHandler(testConfig(), allowlist.NewFromEnv(), c, fetcher.New(testLogger()), fake, testLogger())
+	h := NewAsyncBatchHandler(testConfig(), allowlist.NewFromEnv(), c, fetcher.New(testLogger()), fake, limiter.New(0), testLogger())
 	encoded := base64.StdEncoding.EncodeToString(pngBytes(t, 4, 4))
 	items := []batchRequestItem{
 		{UUID: "a", Base64: encoded, ContentType: "image/png", Params: nsfwParams()},
@@ -142,7 +143,7 @@ func TestAsyncBatchBase64(t *testing.T) {
 func TestAsyncBatchRejectsURLAndBase64Together(t *testing.T) {
 	t.Setenv("IMAGE_URL_ALLOWLIST", "")
 
-	h := NewAsyncBatchHandler(testConfig(), allowlist.NewFromEnv(), nil, fetcher.New(testLogger()), nil, testLogger())
+	h := NewAsyncBatchHandler(testConfig(), allowlist.NewFromEnv(), nil, fetcher.New(testLogger()), nil, limiter.New(0), testLogger())
 	body, err := json.Marshal(asyncBatchRequest{
 		Items: []batchRequestItem{
 			{UUID: "a", URL: "https://example.com/a.png", Base64: "abc"},

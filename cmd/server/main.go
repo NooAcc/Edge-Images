@@ -12,6 +12,7 @@ import (
 	"edge-image/internal/cache"
 	"edge-image/internal/config"
 	"edge-image/internal/fetcher"
+	"edge-image/internal/limiter"
 	"edge-image/internal/logger"
 	"edge-image/internal/nsfw"
 	"edge-image/internal/nsfw/onnx"
@@ -84,8 +85,11 @@ func main() {
 	}
 
 	imageHandler := server.NewHandler(cfg, al, c, f, classifier, log)
-	batchHandler := server.NewBatchHandler(cfg, al, c, f, classifier, log)
-	asyncBatchHandler := server.NewAsyncBatchHandler(cfg, al, c, f, classifier, log)
+	// One limiter shared by the sync and async batch handlers, so
+	// BATCH_CONCURRENCY is a process-wide cap.
+	batchLimit := limiter.New(cfg.BatchConcurrency)
+	batchHandler := server.NewBatchHandler(cfg, al, c, f, classifier, batchLimit, log)
+	asyncBatchHandler := server.NewAsyncBatchHandler(cfg, al, c, f, classifier, batchLimit, log)
 
 	mux := http.NewServeMux()
 

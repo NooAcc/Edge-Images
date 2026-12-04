@@ -13,6 +13,7 @@ import (
 	"edge-image/internal/cache"
 	"edge-image/internal/config"
 	"edge-image/internal/fetcher"
+	"edge-image/internal/limiter"
 	"edge-image/internal/nsfw"
 )
 
@@ -46,8 +47,8 @@ type AsyncBatchHandler struct {
 	runner *batchRunner
 }
 
-func NewAsyncBatchHandler(cfg config.PlatformConfig, al *allowlist.Allowlist, c *cache.Cache, f *fetcher.Fetcher, classifier nsfw.Classifier, log *slog.Logger) *AsyncBatchHandler {
-	return &AsyncBatchHandler{runner: newBatchRunner(cfg, al, c, f, classifier, log)}
+func NewAsyncBatchHandler(cfg config.PlatformConfig, al *allowlist.Allowlist, c *cache.Cache, f *fetcher.Fetcher, classifier nsfw.Classifier, lim *limiter.Limiter, log *slog.Logger) *AsyncBatchHandler {
+	return &AsyncBatchHandler{runner: newBatchRunner(cfg, al, c, f, classifier, lim, log)}
 }
 
 func (h *AsyncBatchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

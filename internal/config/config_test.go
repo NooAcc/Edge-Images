@@ -104,3 +104,23 @@ func TestLoadNSFWPaths(t *testing.T) {
 		t.Fatalf("ORTLibPath = %q", cfg.NSFW.ORTLibPath)
 	}
 }
+
+func TestLoadBatchConcurrency(t *testing.T) {
+	cases := map[string]int{
+		"":    DefaultBatchConcurrency,
+		"abc": DefaultBatchConcurrency,
+		"0":   DefaultBatchConcurrency,
+		"-3":  DefaultBatchConcurrency,
+		"8":   8,
+	}
+	for raw, want := range cases {
+		t.Run("raw="+raw, func(t *testing.T) {
+			clearNSFWEnv(t)
+			t.Setenv("BATCH_CONCURRENCY", raw)
+
+			if got := Load().BatchConcurrency; got != want {
+				t.Fatalf("BatchConcurrency = %d, want %d", got, want)
+			}
+		})
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"edge-image/internal/cache"
 	"edge-image/internal/config"
 	"edge-image/internal/fetcher"
+	"edge-image/internal/limiter"
 	"edge-image/internal/nsfw"
 	"edge-image/internal/params"
 	"edge-image/internal/processor"
@@ -51,10 +52,15 @@ type batchRunner struct {
 	fetch *fetcher.Fetcher
 	nsfw  *nsfwService
 	log   *slog.Logger
+
+	// limit bounds concurrent downloads and image processing jobs. It is
+	// created once in main and shared by the sync and async handlers.
+	limit *limiter.Limiter
 }
 
-func newBatchRunner(cfg config.PlatformConfig, al *allowlist.Allowlist, c *cache.Cache, f *fetcher.Fetcher, classifier nsfw.Classifier, log *slog.Logger) *batchRunner {
+func newBatchRunner(cfg config.PlatformConfig, al *allowlist.Allowlist, c *cache.Cache, f *fetcher.Fetcher, classifier nsfw.Classifier, lim *limiter.Limiter, log *slog.Logger) *batchRunner {
 	return &batchRunner{
+		limit: lim,
 		cfg:   cfg,
 		al:    al,
 		cache: c,
@@ -68,8 +74,8 @@ type BatchHandler struct {
 	runner *batchRunner
 }
 
-func NewBatchHandler(cfg config.PlatformConfig, al *allowlist.Allowlist, c *cache.Cache, f *fetcher.Fetcher, classifier nsfw.Classifier, log *slog.Logger) *BatchHandler {
-	return &BatchHandler{runner: newBatchRunner(cfg, al, c, f, classifier, log)}
+func NewBatchHandler(cfg config.PlatformConfig, al *allowlist.Allowlist, c *cache.Cache, f *fetcher.Fetcher, classifier nsfw.Classifier, lim *limiter.Limiter, log *slog.Logger) *BatchHandler {
+	return &BatchHandler{runner: newBatchRunner(cfg, al, c, f, classifier, lim, log)}
 }
 
 func (h *BatchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -352,6 +358,13 @@ func (r *batchRunner) process(ctx context.Context, items []batchRequestItem, log
 		fetchWg.Add(1)
 		go func(url string, indices []int) {
 			defer fetchWg.Done()
+			if !r.limit.Acquire(ctx) {
+				sourceMu.Lock()
+				sourceCache[url] = &sourceEntry{err: ctx.Err()}
+				sourceMu.Unlock()
+				return
+			}
+			defer r.limit.Release()
 			isVideo := pending[indices[0]].isVideo
 			entry := &sourceEntry{}
 
@@ -432,6 +445,11 @@ func (r *batchRunner) process(ctx context.Context, items []batchRequestItem, log
 		processWg.Add(1)
 		go func() {
 			defer processWg.Done()
+			if !r.limit.Acquire(ctx) {
+				setResponse(item.uuid, batchResponseItem{Success: false, Error: "Request canceled"})
+				return
+			}
+			defer r.limit.Release()
 
 			p := item.params
 			url := p.URL

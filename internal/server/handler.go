@@ -523,5 +523,5 @@ func buildProcessedCacheKey(p *params.Params) string {
 	return cache.BuildCacheKey("processed", p.URL,
 		fmt.Sprintf("%d", p.Width), fmt.Sprintf("%d", p.Height),
 		p.Crop, p.Size, fmt.Sprintf("%d", p.Quality), p.Format,
-		fmt.Sprintf("%d", p.Rotate), p.Flip)
+		fmt.Sprintf("%d", p.Rotate), p.Flip, p.BackgroundHex)
 }

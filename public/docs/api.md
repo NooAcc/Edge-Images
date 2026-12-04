@@ -541,6 +541,7 @@ IMAGE_URL_ALLOWLIST=example.com,trusted-cdn.com
 | `PLATFORM` | `huggingface` | 部署平台预设；未知值回退为默认预设 |
 | `MAX_DIMENSION` | `2048` | 输出尺寸上限（px） |
 | `DEFAULT_QUALITY` | `90` | 默认输出质量 1–100 |
+| `BATCH_CONCURRENCY` | `4` | 同步批量和异步批量共享的上限：两个接口合计同时进行的下载和图片处理数量（不含单图接口 `/api/media/`）；小于 1 或非法值回落为 4 |
 | `CACHE_MAX_MEMORY_MB` | `3072` | 内存缓存上限（MB） |
 | `CACHE_MAX_DISK_GB` | `50` | 磁盘缓存上限（GB） |
 | `IMAGE_URL_ALLOWLIST` | 允许全部 | 源媒体域名白名单 |

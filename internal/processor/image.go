@@ -235,9 +235,6 @@ func applyBackgroundEmbed(image *vips.ImageRef, params ImageParams) error {
 		return nil
 	}
 	bg := params.Background
-	if bg[0] == 255 && bg[1] == 255 && bg[2] == 255 {
-		return nil // default white — no embedding needed
-	}
 
 	actualW := image.Width()
 	actualH := image.Height()
@@ -251,7 +248,10 @@ func applyBackgroundEmbed(image *vips.ImageRef, params ImageParams) error {
 		canvasH = actualH
 	}
 
-	if actualW >= canvasW && actualH >= canvasH {
+	// Embedding only pads: never shrink the canvas below the image.
+	canvasW = max(canvasW, actualW)
+	canvasH = max(canvasH, actualH)
+	if canvasW == actualW && canvasH == actualH {
 		return nil
 	}
 
@@ -323,8 +323,18 @@ func exportImage(image *vips.ImageRef, params ImageParams, log *slog.Logger) (*I
 		Height:   image.Height(),
 		Format:   params.Format,
 		Size:     len(buf),
-		Channels: 4,
+		Channels: outputChannels(image, params.Format),
 	}, nil
+}
+
+// outputChannels reports the number of colour channels in the encoded output.
+// JPEG has no alpha channel, so an alpha band is not counted for it.
+func outputChannels(image *vips.ImageRef, format string) int {
+	bands := image.Bands()
+	if format == "jpeg" && image.HasAlpha() && bands > 1 {
+		return bands - 1
+	}
+	return bands
 }
 
 // ---------------------------------------------------------------------------
@@ -342,7 +352,7 @@ func ProbeImageMetadata(source []byte, log *slog.Logger) (*ImageMetadata, error)
 		Width:    image.Width(),
 		Height:   image.Height(),
 		Format:   strings.TrimPrefix(image.Format().FileExt(), "."),
-		Channels: 4,
+		Channels: image.Bands(),
 	}, nil
 }
 

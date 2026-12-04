@@ -26,6 +26,10 @@ type NSFWConfig struct {
 	ConcurrencyWarning bool
 }
 
+// DefaultBatchConcurrency bounds how many batch downloads / image
+// processing jobs run at once when BATCH_CONCURRENCY is unset or invalid.
+const DefaultBatchConcurrency = 4
+
 type PlatformConfig struct {
 	MaxDimension     int
 	DefaultQuality   int
@@ -36,8 +40,9 @@ type PlatformConfig struct {
 
 var presets = map[string]PlatformConfig{
 	"huggingface": {
-		MaxDimension:   2048,
-		DefaultQuality: 90,
+		MaxDimension:     2048,
+		DefaultQuality:   90,
+		BatchConcurrency: DefaultBatchConcurrency,
 		Cache: CacheConfig{
 			Type:        "lru+disk",
 			MaxMemoryMB: 3072,
@@ -63,6 +68,9 @@ func Load() PlatformConfig {
 	}
 	if v := envInt("DEFAULT_QUALITY"); v > 0 {
 		preset.DefaultQuality = v
+	}
+	if v := envInt("BATCH_CONCURRENCY"); v > 0 {
+		preset.BatchConcurrency = v
 	}
 	if v := envInt("CACHE_MAX_MEMORY_MB"); v > 0 {
 		preset.Cache.MaxMemoryMB = v
