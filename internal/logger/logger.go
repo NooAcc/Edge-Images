@@ -8,8 +8,12 @@ import (
 var defaultLogger *slog.Logger
 
 func init() {
+	level := slog.LevelInfo
+	if IsDebug() {
+		level = slog.LevelDebug
+	}
 	defaultLogger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelInfo,
+		Level: level,
 	}))
 	slog.SetDefault(defaultLogger)
 }

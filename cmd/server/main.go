@@ -84,12 +84,16 @@ func main() {
 		log.Warn("nsfw: invalid NSFW_CONCURRENCY, using default", "concurrency", cfg.NSFW.Concurrency)
 	}
 
-	imageHandler := server.NewHandler(cfg, al, c, f, classifier, log)
+	// Share one NSFWService across all handlers so NSFW_CONCURRENCY is a
+	// process-wide cap on concurrent full-resolution decodes and inferences.
+	nsfwSvc := server.NewNSFWService(classifier, c, log, cfg.NSFW.Concurrency)
+
+	imageHandler := server.NewHandler(cfg, al, c, f, classifier, log).WithNSFWService(nsfwSvc)
 	// One limiter shared by the sync and async batch handlers, so
 	// BATCH_CONCURRENCY is a process-wide cap.
 	batchLimit := limiter.New(cfg.BatchConcurrency)
-	batchHandler := server.NewBatchHandler(cfg, al, c, f, classifier, batchLimit, log)
-	asyncBatchHandler := server.NewAsyncBatchHandler(cfg, al, c, f, classifier, batchLimit, log)
+	batchHandler := server.NewBatchHandler(cfg, al, c, f, classifier, batchLimit, log).WithNSFWService(nsfwSvc)
+	asyncBatchHandler := server.NewAsyncBatchHandler(cfg, al, c, f, classifier, batchLimit, log).WithNSFWService(nsfwSvc)
 
 	mux := http.NewServeMux()
 
@@ -148,6 +152,9 @@ func main() {
 
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Error("server: shutdown failed", "error", err)
+	}
+	if err := asyncBatchHandler.Shutdown(ctx); err != nil {
+		log.Error("server: async batch shutdown timed out", "error", err)
 	}
 
 	log.Info("server: stopped")

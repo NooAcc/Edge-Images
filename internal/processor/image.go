@@ -118,6 +118,9 @@ func ProcessImage(source []byte, params ImageParams, log *slog.Logger) (*ImageRe
 	}
 
 	if err != nil {
+		if image != nil {
+			image.Close()
+		}
 		return nil, fmt.Errorf("load image: %w", err)
 	}
 	defer image.Close()

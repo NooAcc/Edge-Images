@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"edge-image/internal/allowlist"
@@ -49,10 +50,47 @@ type callbackItem struct {
 // AsyncBatchHandler processes batches asynchronously and POSTs results to a callback URL.
 type AsyncBatchHandler struct {
 	runner *batchRunner
+	wg     sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func NewAsyncBatchHandler(cfg config.PlatformConfig, al *allowlist.Allowlist, c *cache.Cache, f *fetcher.Fetcher, classifier nsfw.Classifier, lim *limiter.Limiter, log *slog.Logger) *AsyncBatchHandler {
-	return &AsyncBatchHandler{runner: newBatchRunner(cfg, al, c, f, classifier, lim, log)}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &AsyncBatchHandler{
+		runner: newBatchRunner(cfg, al, c, f, classifier, lim, log),
+		ctx:    ctx,
+		cancel: cancel,
+	}
+}
+
+// WithNSFWService replaces the handler's NSFWService with a shared instance.
+func (h *AsyncBatchHandler) WithNSFWService(s *NSFWService) *AsyncBatchHandler {
+	if s != nil {
+		h.runner.nsfw = s
+	}
+	return h
+}
+
+// Shutdown waits for all accepted background batch jobs to finish, or cancels
+// them if ctx expires first. Call after http.Server.Shutdown so no new jobs
+// can be accepted.
+func (h *AsyncBatchHandler) Shutdown(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		h.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		h.cancel()
+		return nil
+	case <-ctx.Done():
+		h.cancel()
+		<-done
+		return ctx.Err()
+	}
 }
 
 func (h *AsyncBatchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -116,14 +154,18 @@ func (h *AsyncBatchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 
 	// Process in background
-	go h.processAsync(jobID, req.Items, req.CallbackURL, log)
+	h.wg.Add(1)
+	go func() {
+		defer h.wg.Done()
+		h.processAsync(jobID, req.Items, req.CallbackURL, log)
+	}()
 }
 
 func (h *AsyncBatchHandler) processAsync(jobID string, items []batchRequestItem, callbackURL string, log *slog.Logger) {
 	start := time.Now()
 
 	// The HTTP request context is already finished by the time this runs.
-	response := h.runner.process(context.Background(), items, log)
+	response := h.runner.process(h.ctx, items, log)
 
 	elapsed := time.Since(start)
 	log.Info("asyncBatch.processing.complete", "duration", elapsed.String(), "count", len(items))
@@ -166,8 +208,13 @@ func (h *AsyncBatchHandler) sendCallback(callbackURL string, payload callbackPay
 		return
 	}
 
+	allowPrivate := strings.EqualFold(os.Getenv("CALLBACK_ALLOW_PRIVATE"), "true")
+	transport := &http.Transport{
+		DialContext: safeCallbackDialContext(allowPrivate),
+	}
 	client := &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout:   30 * time.Second,
+		Transport: transport,
 		// Do not follow redirects on webhook callbacks to prevent SSRF via redirect.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -178,10 +225,17 @@ func (h *AsyncBatchHandler) sendCallback(callbackURL string, payload callbackPay
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			delay := time.Duration(1<<uint(attempt-1)) * time.Second // 1s, 2s
-			time.Sleep(delay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-h.ctx.Done():
+				timer.Stop()
+				log.Warn("asyncBatch.callback.canceled", "jobId", payload.JobID)
+				return
+			}
 		}
 
-		req, err := http.NewRequest(http.MethodPost, callbackURL, bytes.NewReader(data))
+		req, err := http.NewRequestWithContext(h.ctx, http.MethodPost, callbackURL, bytes.NewReader(data))
 		if err != nil {
 			log.Error("asyncBatch.callback.request_failed", "error", err, "attempt", attempt+1)
 			continue
@@ -223,10 +277,48 @@ func validateCallbackURL(rawURL string) error {
 		return fmt.Errorf("callbackUrl host is not allowed")
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-			ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		if isDisallowedCallbackIP(ip) {
 			return fmt.Errorf("callbackUrl host is not allowed")
 		}
 	}
 	return nil
+}
+
+func isDisallowedCallbackIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+// safeCallbackDialContext resolves the target hostname at dial time and
+// rejects private/loopback/link-local IPs to prevent SSRF and DNS rebinding.
+func safeCallbackDialContext(allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	if allowPrivate {
+		return dialer.DialContext
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isDisallowedCallbackIP(ip) {
+				return nil, fmt.Errorf("callbackUrl host is not allowed")
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("callbackUrl host did not resolve")
+		}
+		for _, ipAddr := range ips {
+			if isDisallowedCallbackIP(ipAddr.IP) {
+				return nil, fmt.Errorf("callbackUrl resolved to disallowed IP")
+			}
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	}
 }

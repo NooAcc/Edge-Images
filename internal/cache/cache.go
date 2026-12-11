@@ -285,6 +285,25 @@ func (c *Cache) buildFilePath(key string) string {
 	return filepath.Join(c.basePath, filesDir, keyType, prefix, hash)
 }
 
+// keyFromFilePath reconstructs the cache key from a data file path so Cleanup
+// acquires the same keyLock shard as Get and Set.
+func (c *Cache) keyFromFilePath(dataPath string) string {
+	rel, err := filepath.Rel(filepath.Join(c.basePath, filesDir), dataPath)
+	if err != nil {
+		return dataPath
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) >= 2 {
+		keyType := parts[0]
+		hash := parts[len(parts)-1]
+		if keyType == "other" {
+			return hash
+		}
+		return keyType + ":" + hash
+	}
+	return dataPath
+}
+
 // metaPath returns the sidecar .meta file path for a given key.
 func (c *Cache) metaPath(key string) string {
 	return c.buildFilePath(key) + metaExt
@@ -400,13 +419,27 @@ func (c *Cache) Cleanup() {
 			break
 		}
 
+		mu := c.keyLock(c.keyFromFilePath(e.dataPath))
+		mu.Lock()
+		info, statErr := os.Stat(e.dataPath)
+		if statErr != nil {
+			mu.Unlock()
+			continue
+		}
+		if info.ModTime().After(e.mtime) {
+			mu.Unlock()
+			continue
+		}
+
 		// Remove data file
 		if err := os.Remove(e.dataPath); err != nil && !os.IsNotExist(err) {
+			mu.Unlock()
 			c.log.Warn("cache: cleanup delete file failed", "path", e.dataPath, "error", err)
 			continue
 		}
 		// Remove sidecar meta file (ignore if absent)
 		_ = os.Remove(e.dataPath + metaExt)
+		mu.Unlock()
 
 		freed += e.size
 	}

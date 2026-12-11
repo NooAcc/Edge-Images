@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,14 @@ func NewHandler(cfg config.PlatformConfig, al *allowlist.Allowlist, c *cache.Cac
 	}
 }
 
+// WithNSFWService replaces the handler's NSFWService with a shared instance.
+func (h *Handler) WithNSFWService(s *NSFWService) *Handler {
+	if s != nil {
+		h.nsfw = s
+	}
+	return h
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
@@ -74,7 +83,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	log := h.log.With("sourceUrl", p.URL, "isVideo", isVideo)
 
 	if p.Format == "json" {
-		h.handleMetadata(w, p, isVideo, log)
+		h.handleMetadata(r.Context(), w, p, isVideo, log)
 		return
 	}
 
@@ -116,7 +125,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if !predsOK {
-			source, _, err := h.fetchSource(p, isVideo, log)
+			source, _, _, err := h.fetchSource(r.Context(), p, isVideo, log)
 			if err != nil {
 				h.writeNSFWError(w, log, fmt.Errorf("nsfw: fetch source: %w", err))
 				return
@@ -138,7 +147,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sourceBuffer, sourceContentType, err := h.fetchSource(p, isVideo, log)
+	sourceBuffer, sourceContentType, sourceFromCache, err := h.fetchSource(r.Context(), p, isVideo, log)
 	if err != nil {
 		log.Warn("handler: fetch failed", "error", err)
 		sendJSON(w, http.StatusBadGateway, map[string]string{
@@ -168,8 +177,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		procErr := err
 
 		if !p.NSFW {
-			w.Header().Set("Content-Type", sourceContentType)
-			w.Header().Set("Cache-Control", cacheControl)
+			w.Header().Set("Content-Type", safeFallbackContentType(sourceContentType))
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Processor", processorName)
 			w.Header().Set("X-Processing-Error", sanitizeHeader(procErr.Error()))
 			w.Write(sourceBuffer)
@@ -205,6 +215,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.cache != nil {
+		if !isVideo && !sourceFromCache {
+			sourceKey := cache.BuildCacheKey("source", p.URL)
+			h.cache.Set(sourceKey, &cache.Entry{
+				Buffer:      sourceBuffer,
+				ContentType: sourceContentType,
+			})
+		}
 		key := buildProcessedCacheKey(p)
 		h.cache.Set(key, &cache.Entry{
 			Buffer:      result.Buffer,
@@ -241,43 +258,62 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.writeNSFWImage(w, body, result.Width, result.Height, result.Format, len(result.Buffer), false, "")
 }
 
-// fetchSource returns the source bytes and content type, using the source
-// cache for images (videos always go through frame extraction).
-func (h *Handler) fetchSource(p *params.Params, isVideo bool, log *slog.Logger) ([]byte, string, error) {
+// fetchSource returns the source bytes, content type, and whether the bytes
+// came from the source cache (videos always go through frame extraction).
+func (h *Handler) fetchSource(ctx context.Context, p *params.Params, isVideo bool, log *slog.Logger) ([]byte, string, bool, error) {
 	if isVideo {
-		frame, err := processor.ExtractVideoFrame(p.URL, h.fetch, log)
+		frame, err := processor.ExtractVideoFrameContext(ctx, p.URL, h.fetch, log)
 		if err != nil {
-			return nil, "", err
+			return nil, "", false, err
 		}
-		return frame, "image/jpeg", nil
+		return frame, "image/jpeg", false, nil
 	}
 
 	if h.cache != nil {
 		sourceKey := cache.BuildCacheKey("source", p.URL)
 		if entry, found := h.cache.Get(sourceKey); found {
-			return entry.Buffer, entry.ContentType, nil
+			return entry.Buffer, entry.ContentType, true, nil
 		}
 	}
 
-	result, err := h.fetch.FetchImage(p.URL)
+	result, err := h.fetch.FetchImageContext(ctx, p.URL)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 
-	if h.cache != nil {
-		sourceKey := cache.BuildCacheKey("source", p.URL)
-		h.cache.Set(sourceKey, &cache.Entry{
-			Buffer:      result.Buffer,
-			ContentType: result.ContentType,
-		})
-	}
+	return result.Buffer, result.ContentType, false, nil
+}
 
-	return result.Buffer, result.ContentType, nil
+var safeFallbackImageTypes = map[string]bool{
+	"image/jpeg":               true,
+	"image/png":                true,
+	"image/webp":               true,
+	"image/gif":                true,
+	"image/avif":               true,
+	"image/bmp":                true,
+	"image/tiff":               true,
+	"image/x-icon":             true,
+	"image/vnd.microsoft.icon": true,
+}
+
+// safeFallbackContentType restricts degraded-original responses to safe raster
+// image types so non-image or active content (e.g. text/html, image/svg+xml)
+// cannot execute scripts under the Edge-Images origin.
+func safeFallbackContentType(ct string) string {
+	normalized := strings.ToLower(strings.TrimSpace(ct))
+	if safeFallbackImageTypes[normalized] {
+		return normalized
+	}
+	return "application/octet-stream"
 }
 
 func (h *Handler) writeNSFWImage(w http.ResponseWriter, body []byte, width, height int, format string, size int, cacheHit bool, processingErr string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", cacheControl)
+	if processingErr != "" {
+		w.Header().Set("Cache-Control", "no-store")
+	} else {
+		w.Header().Set("Cache-Control", cacheControl)
+	}
 	w.Header().Set("X-Processor", processorName)
 	w.Header().Set("X-Image-Width", strconv.Itoa(width))
 	w.Header().Set("X-Image-Height", strconv.Itoa(height))
@@ -308,7 +344,7 @@ func (h *Handler) writeNSFWError(w http.ResponseWriter, log *slog.Logger, err er
 	})
 }
 
-func (h *Handler) handleMetadata(w http.ResponseWriter, p *params.Params, isVideo bool, log *slog.Logger) {
+func (h *Handler) handleMetadata(ctx context.Context, w http.ResponseWriter, p *params.Params, isVideo bool, log *slog.Logger) {
 	if h.cache != nil {
 		key := cache.BuildCacheKey("meta", p.URL)
 		if entry, found := h.cache.Get(key); found {
@@ -323,7 +359,7 @@ func (h *Handler) handleMetadata(w http.ResponseWriter, p *params.Params, isVide
 	var data interface{}
 
 	if isVideo {
-		meta, err := processor.ProbeVideoMetadata(p.URL, h.fetch, log)
+		meta, err := processor.ProbeVideoMetadataContext(ctx, p.URL, h.fetch, log)
 		if err != nil {
 			log.Warn("handler: video probe failed", "error", err)
 			sendJSON(w, http.StatusBadGateway, map[string]string{
@@ -356,7 +392,7 @@ func (h *Handler) handleMetadata(w http.ResponseWriter, p *params.Params, isVide
 		}
 
 		if sourceBuffer == nil {
-			result, err := h.fetch.FetchImageRange(p.URL, fetcher.DefaultMetaRange)
+			result, err := h.fetch.FetchImageRangeContext(ctx, p.URL, fetcher.DefaultMetaRange)
 			if err != nil {
 				log.Warn("handler: image metadata fetch failed", "error", err)
 				sendJSON(w, http.StatusBadGateway, map[string]string{
@@ -378,7 +414,7 @@ func (h *Handler) handleMetadata(w http.ResponseWriter, p *params.Params, isVide
 			if len(sourceBuffer) >= int(fetcher.DefaultMetaRange) {
 				// Partial download probe failed — try full download
 				log.Warn("handler: image probe failed, trying full download", "error", err)
-				fullResult, fullErr := h.fetch.FetchImage(p.URL)
+				fullResult, fullErr := h.fetch.FetchImageContext(ctx, p.URL)
 				if fullErr != nil {
 					sendJSON(w, http.StatusBadGateway, map[string]string{
 						"error":   "Bad Gateway",

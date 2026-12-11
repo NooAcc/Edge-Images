@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -76,6 +78,14 @@ type BatchHandler struct {
 
 func NewBatchHandler(cfg config.PlatformConfig, al *allowlist.Allowlist, c *cache.Cache, f *fetcher.Fetcher, classifier nsfw.Classifier, lim *limiter.Limiter, log *slog.Logger) *BatchHandler {
 	return &BatchHandler{runner: newBatchRunner(cfg, al, c, f, classifier, lim, log)}
+}
+
+// WithNSFWService replaces the handler's NSFWService with a shared instance.
+func (h *BatchHandler) WithNSFWService(s *NSFWService) *BatchHandler {
+	if s != nil {
+		h.runner.nsfw = s
+	}
+	return h
 }
 
 func (h *BatchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -227,6 +237,7 @@ func (r *batchRunner) process(ctx context.Context, items []batchRequestItem, log
 		inlineContentType string
 	}
 	var pending []pendingItem
+	var metaPending []pendingItem
 
 	nsfwResults := make(map[string]*nsfw.Predictions)
 	nsfwErrs := make(map[string]error)
@@ -259,17 +270,14 @@ func (r *batchRunner) process(ctx context.Context, items []batchRequestItem, log
 		isVideo := !isInline && videoExtensions.MatchString(p.URL)
 
 		if p.Format == "json" {
-			var data interface{}
-			if isInline {
-				data, err = r.handleInlineMetadata(p, inlineBuf, inlineCT, log)
-			} else {
-				data, err = r.handleMetadata(p, isVideo, log)
-			}
-			if err != nil {
-				setResponse(item.UUID, batchResponseItem{Success: false, Error: err.Error()})
-			} else {
-				setResponse(item.UUID, batchResponseItem{Success: true, Data: data})
-			}
+			metaPending = append(metaPending, pendingItem{
+				uuid:              item.UUID,
+				params:            p,
+				isVideo:           isVideo,
+				inline:            isInline,
+				inlineBuffer:      inlineBuf,
+				inlineContentType: inlineCT,
+			})
 			continue
 		}
 
@@ -326,6 +334,39 @@ func (r *batchRunner) process(ctx context.Context, items []batchRequestItem, log
 		})
 	}
 
+	// ---- phase 0: probe metadata items concurrently under limiter ----
+	if len(metaPending) > 0 {
+		var metaWg sync.WaitGroup
+		for _, item := range metaPending {
+			item := item
+			metaWg.Add(1)
+			go func() {
+				defer metaWg.Done()
+				if !r.limit.Acquire(ctx) {
+					setResponse(item.uuid, batchResponseItem{Success: false, Error: "Request canceled"})
+					return
+				}
+				defer r.limit.Release()
+
+				var (
+					data interface{}
+					err  error
+				)
+				if item.inline {
+					data, err = r.handleInlineMetadata(item.params, item.inlineBuffer, item.inlineContentType, log)
+				} else {
+					data, err = r.handleMetadata(ctx, item.params, item.isVideo, log)
+				}
+				if err != nil {
+					setResponse(item.uuid, batchResponseItem{Success: false, Error: err.Error()})
+				} else {
+					setResponse(item.uuid, batchResponseItem{Success: true, Data: data})
+				}
+			}()
+		}
+		metaWg.Wait()
+	}
+
 	// ---- phase 1: fetch every source URL needed by pending items ----
 	type sourceEntry struct {
 		buffer      []byte
@@ -377,7 +418,7 @@ func (r *batchRunner) process(ctx context.Context, items []batchRequestItem, log
 
 			if entry.buffer == nil {
 				if isVideo {
-					frame, err := processor.ExtractVideoFrame(url, r.fetch, log)
+					frame, err := processor.ExtractVideoFrameContext(ctx, url, r.fetch, log)
 					if err != nil {
 						entry.err = err
 					} else {
@@ -385,7 +426,7 @@ func (r *batchRunner) process(ctx context.Context, items []batchRequestItem, log
 						entry.contentType = "image/jpeg"
 					}
 				} else {
-					result, err := r.fetch.FetchImage(url)
+					result, err := r.fetch.FetchImageContext(ctx, url)
 					if err != nil {
 						entry.err = err
 					} else {
@@ -559,18 +600,19 @@ func nsfwItemError(err error) string {
 	return "nsfw: " + msg
 }
 
-func (r *batchRunner) handleMetadata(p *params.Params, isVideo bool, log *slog.Logger) (interface{}, error) {
+func (r *batchRunner) handleMetadata(ctx context.Context, p *params.Params, isVideo bool, log *slog.Logger) (interface{}, error) {
 	if r.cache != nil {
 		key := cache.BuildCacheKey("meta", p.URL)
 		if entry, found := r.cache.Get(key); found {
 			var data interface{}
-			json.Unmarshal(entry.Buffer, &data)
-			return data, nil
+			if err := json.Unmarshal(entry.Buffer, &data); err == nil && data != nil {
+				return data, nil
+			}
 		}
 	}
 
 	if isVideo {
-		meta, err := processor.ProbeVideoMetadata(p.URL, r.fetch, log)
+		meta, err := processor.ProbeVideoMetadataContext(ctx, p.URL, r.fetch, log)
 		if err != nil {
 			return nil, err
 		}
@@ -583,14 +625,17 @@ func (r *batchRunner) handleMetadata(p *params.Params, isVideo bool, log *slog.L
 		return data, nil
 	}
 
-	result, err := r.fetch.FetchImageRange(p.URL, fetcher.DefaultMetaRange)
+	result, err := r.fetch.FetchImageRangeContext(ctx, p.URL, fetcher.DefaultMetaRange)
 	if err != nil {
 		return nil, err
 	}
 
 	meta, err := processor.ProbeImageMetadata(result.Buffer, log)
 	if err != nil {
-		fullResult, fullErr := r.fetch.FetchImage(p.URL)
+		if len(result.Buffer) < int(fetcher.DefaultMetaRange) {
+			return nil, err
+		}
+		fullResult, fullErr := r.fetch.FetchImageContext(ctx, p.URL)
 		if fullErr != nil {
 			return nil, fullErr
 		}
@@ -622,8 +667,9 @@ func (r *batchRunner) handleInlineMetadata(p *params.Params, buffer []byte, cont
 		key := cache.BuildCacheKey("meta", p.URL)
 		if entry, found := r.cache.Get(key); found {
 			var data interface{}
-			json.Unmarshal(entry.Buffer, &data)
-			return data, nil
+			if err := json.Unmarshal(entry.Buffer, &data); err == nil && data != nil {
+				return data, nil
+			}
 		}
 	}
 
@@ -656,7 +702,23 @@ func (r *batchRunner) cacheMetadata(url string, data interface{}) {
 func buildQueryFromParams(p map[string]interface{}) map[string][]string {
 	query := make(map[string][]string)
 	for k, v := range p {
-		query[k] = []string{fmt.Sprintf("%v", v)}
+		if v == nil {
+			continue
+		}
+		var s string
+		switch val := v.(type) {
+		case float64:
+			if math.Trunc(val) == val && val >= math.MinInt64 && val <= math.MaxInt64 {
+				s = strconv.FormatInt(int64(val), 10)
+			} else {
+				s = strconv.FormatFloat(val, 'f', -1, 64)
+			}
+		case string:
+			s = val
+		default:
+			s = fmt.Sprintf("%v", v)
+		}
+		query[k] = []string{s}
 	}
 	return query
 }

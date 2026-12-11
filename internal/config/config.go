@@ -72,10 +72,13 @@ func Load() PlatformConfig {
 	if v := envInt("BATCH_CONCURRENCY"); v > 0 {
 		preset.BatchConcurrency = v
 	}
-	if v := envInt("CACHE_MAX_MEMORY_MB"); v > 0 {
+	if v := strings.TrimSpace(os.Getenv("CACHE_TYPE")); v != "" {
+		preset.Cache.Type = strings.ToLower(v)
+	}
+	if v, ok := envNonNegativeInt("CACHE_MAX_MEMORY_MB"); ok {
 		preset.Cache.MaxMemoryMB = v
 	}
-	if v := envInt("CACHE_MAX_DISK_GB"); v > 0 {
+	if v, ok := envNonNegativeInt("CACHE_MAX_DISK_GB"); ok {
 		preset.Cache.MaxDiskGB = v
 	}
 
@@ -124,6 +127,18 @@ func envInt(key string) int {
 		return 0
 	}
 	return n
+}
+
+func envNonNegativeInt(key string) (int, bool) {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // envFloat parses a finite float. The bool is false when the variable is

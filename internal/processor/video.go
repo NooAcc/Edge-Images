@@ -41,21 +41,28 @@ type ffprobeOutput struct {
 }
 
 func ProbeVideoMetadata(url string, fetch *fetcher.Fetcher, log *slog.Logger) (*VideoMetadata, error) {
+	return ProbeVideoMetadataContext(context.Background(), url, fetch, log)
+}
+
+func ProbeVideoMetadataContext(ctx context.Context, url string, fetch *fetcher.Fetcher, log *slog.Logger) (*VideoMetadata, error) {
 	log.Info("video.probe.start", "url", url)
 
-	result, err := fetch.FetchVideoRange(url)
+	result, err := fetch.FetchVideoRangeContext(ctx, url)
 	if err != nil {
 		return nil, fmt.Errorf("fetch video range: %w", err)
 	}
 
-	meta, err := probeVideoBuffer(result.Buffer, log)
+	meta, err := probeVideoBuffer(ctx, result.Buffer, log)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		log.Info("video.probe.range_fallback", "reason", "partial probe failed")
-		fullResult, fullErr := fetch.FetchVideoFull(url)
+		fullResult, fullErr := fetch.FetchVideoFullContext(ctx, url)
 		if fullErr != nil {
 			return nil, fmt.Errorf("fetch video full: %w", fullErr)
 		}
-		meta, err = probeVideoBuffer(fullResult.Buffer, log)
+		meta, err = probeVideoBuffer(ctx, fullResult.Buffer, log)
 		if err != nil {
 			return nil, fmt.Errorf("probe video: %w", err)
 		}
@@ -67,8 +74,22 @@ func ProbeVideoMetadata(url string, fetch *fetcher.Fetcher, log *slog.Logger) (*
 	return meta, nil
 }
 
-func probeVideoBuffer(buffer []byte, log *slog.Logger) (*VideoMetadata, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), VideoTimeout)
+func probeVideoBuffer(parentCtx context.Context, buffer []byte, log *slog.Logger) (*VideoMetadata, error) {
+	// Write buffer to temp file so ffprobe can seek (critical for MP4 moov atom at end).
+	tmpFile, err := os.CreateTemp("", "edge-video-probe-*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := tmpFile.Write(buffer); err != nil {
+		tmpFile.Close()
+		return nil, fmt.Errorf("write temp file: %w", err)
+	}
+	tmpFile.Close()
+
+	ctx, cancel := context.WithTimeout(parentCtx, VideoTimeout)
 	defer cancel()
 
 	ffprobePath := getFfprobePath()
@@ -77,9 +98,8 @@ func probeVideoBuffer(buffer []byte, log *slog.Logger) (*VideoMetadata, error) {
 		"-print_format", "json",
 		"-show_streams",
 		"-show_format",
-		"-",
+		tmpPath,
 	)
-	cmd.Stdin = bytes.NewReader(buffer)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -111,21 +131,28 @@ func probeVideoBuffer(buffer []byte, log *slog.Logger) (*VideoMetadata, error) {
 }
 
 func ExtractVideoFrame(url string, fetch *fetcher.Fetcher, log *slog.Logger) ([]byte, error) {
+	return ExtractVideoFrameContext(context.Background(), url, fetch, log)
+}
+
+func ExtractVideoFrameContext(ctx context.Context, url string, fetch *fetcher.Fetcher, log *slog.Logger) ([]byte, error) {
 	log.Info("video.frame.start", "url", url)
 
-	result, err := fetch.FetchVideoRange(url)
+	result, err := fetch.FetchVideoRangeContext(ctx, url)
 	if err != nil {
 		return nil, fmt.Errorf("fetch video range: %w", err)
 	}
 
-	frame, err := extractFrame(result.Buffer, VideoTimeout, log)
+	frame, err := extractFrame(ctx, result.Buffer, VideoTimeout, log)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		log.Info("video.frame.range_fallback", "reason", "partial decode failed")
-		fullResult, fullErr := fetch.FetchVideoFull(url)
+		fullResult, fullErr := fetch.FetchVideoFullContext(ctx, url)
 		if fullErr != nil {
 			return nil, fmt.Errorf("fetch video full: %w", fullErr)
 		}
-		frame, err = extractFrame(fullResult.Buffer, fetcher.VideoFullTimeout, log)
+		frame, err = extractFrame(ctx, fullResult.Buffer, fetcher.VideoFullTimeout, log)
 		if err != nil {
 			return nil, fmt.Errorf("extract frame: %w", err)
 		}
@@ -135,7 +162,7 @@ func ExtractVideoFrame(url string, fetch *fetcher.Fetcher, log *slog.Logger) ([]
 	return frame, nil
 }
 
-func extractFrame(buffer []byte, timeout time.Duration, log *slog.Logger) ([]byte, error) {
+func extractFrame(parentCtx context.Context, buffer []byte, timeout time.Duration, log *slog.Logger) ([]byte, error) {
 	// Write buffer to temp file so ffmpeg can seek (critical for MP4 moov atom at end)
 	tmpFile, err := os.CreateTemp("", "edge-video-*.tmp")
 	if err != nil {
@@ -150,7 +177,7 @@ func extractFrame(buffer []byte, timeout time.Duration, log *slog.Logger) ([]byt
 	}
 	tmpFile.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	ffmpegPath := getFfmpegPath()

@@ -81,37 +81,62 @@ func (f *Fetcher) WithAllowlist(al *allowlist.Allowlist) *Fetcher {
 }
 
 func (f *Fetcher) FetchImage(url string) (*Result, error) {
-	return f.fetchWithRetry(url, "", DefaultTimeout, f.maxBytes)
+	return f.FetchImageContext(context.Background(), url)
+}
+
+func (f *Fetcher) FetchImageContext(ctx context.Context, url string) (*Result, error) {
+	return f.fetchWithRetry(ctx, url, "", DefaultTimeout, f.maxBytes)
 }
 
 func (f *Fetcher) FetchImageRange(url string, rangeSize int) (*Result, error) {
+	return f.FetchImageRangeContext(context.Background(), url, rangeSize)
+}
+
+func (f *Fetcher) FetchImageRangeContext(ctx context.Context, url string, rangeSize int) (*Result, error) {
 	rangeHeader := fmt.Sprintf("bytes=0-%d", rangeSize-1)
-	return f.fetchWithRetry(url, rangeHeader, DefaultTimeout, int64(rangeSize))
+	return f.fetchWithRetry(ctx, url, rangeHeader, DefaultTimeout, int64(rangeSize))
 }
 
 func (f *Fetcher) FetchVideoRange(url string) (*Result, error) {
+	return f.FetchVideoRangeContext(context.Background(), url)
+}
+
+func (f *Fetcher) FetchVideoRangeContext(ctx context.Context, url string) (*Result, error) {
 	rangeHeader := fmt.Sprintf("bytes=0-%d", VideoRangeSize-1)
-	return f.fetchWithRetry(url, rangeHeader, VideoTimeout, int64(VideoRangeSize))
+	return f.fetchWithRetry(ctx, url, rangeHeader, VideoTimeout, int64(VideoRangeSize))
 }
 
 func (f *Fetcher) FetchVideoFull(url string) (*Result, error) {
-	return f.fetchWithRetry(url, "", VideoFullTimeout, VideoFullMaxBytes)
+	return f.FetchVideoFullContext(context.Background(), url)
 }
 
-func (f *Fetcher) fetchWithRetry(url, rangeHeader string, timeout time.Duration, maxBytes int64) (*Result, error) {
+func (f *Fetcher) FetchVideoFullContext(ctx context.Context, url string) (*Result, error) {
+	return f.fetchWithRetry(ctx, url, "", VideoFullTimeout, VideoFullMaxBytes)
+}
+
+func (f *Fetcher) fetchWithRetry(ctx context.Context, url, rangeHeader string, timeout time.Duration, maxBytes int64) (*Result, error) {
 	var lastErr error
 
 	for attempt := 0; attempt <= DefaultRetryCount; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if attempt > 0 {
 			delay := retryDelays[attempt-1]
 			if attempt > len(retryDelays) {
 				delay = retryDelays[len(retryDelays)-1]
 			}
-			time.Sleep(delay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			}
 			f.log.Warn("fetcher: retry", "url", url, "attempt", attempt, "error", lastErr)
 		}
 
-		result, err := f.fetchOnce(url, rangeHeader, timeout, maxBytes)
+		result, err := f.fetchOnce(ctx, url, rangeHeader, timeout, maxBytes)
 		if err == nil {
 			return result, nil
 		}
@@ -126,13 +151,13 @@ func (f *Fetcher) fetchWithRetry(url, rangeHeader string, timeout time.Duration,
 	return nil, fmt.Errorf("fetch exhausted after %d retries: %w", DefaultRetryCount, lastErr)
 }
 
-func (f *Fetcher) fetchOnce(url, rangeHeader string, timeout time.Duration, maxBytes int64) (*Result, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func (f *Fetcher) fetchOnce(parentCtx context.Context, url, rangeHeader string, timeout time.Duration, maxBytes int64) (*Result, error) {
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return nil, &FetchError{Message: "failed to create request", Retryable: true}
+		return nil, &FetchError{Message: "failed to create request", Retryable: false}
 	}
 
 	setHeaders(req, rangeHeader)
@@ -142,6 +167,9 @@ func (f *Fetcher) fetchOnce(url, rangeHeader string, timeout time.Duration, maxB
 		var fe *FetchError
 		if errors.As(err, &fe) {
 			return nil, fe
+		}
+		if parentCtx.Err() != nil {
+			return nil, &FetchError{Message: parentCtx.Err().Error(), Retryable: false}
 		}
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, &FetchError{Message: "fetch timed out", Retryable: true}
@@ -179,6 +207,9 @@ func (f *Fetcher) fetchOnce(url, rangeHeader string, timeout time.Duration, maxB
 
 	body, err := io.ReadAll(reader)
 	if err != nil {
+		if parentCtx.Err() != nil {
+			return nil, &FetchError{Message: parentCtx.Err().Error(), Retryable: false}
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, &FetchError{Message: "body read timed out", Retryable: true}
 		}

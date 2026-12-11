@@ -18,6 +18,16 @@ import (
 // (missing model or ONNX Runtime library, or invalid configuration).
 var ErrNSFWUnavailable = errors.New("nsfw classifier is not available")
 
+// NSFWService couples a classifier with the per-source-URL prediction cache
+// and a process-wide concurrency semaphore.
+type NSFWService = nsfwService
+
+// NewNSFWService creates a shared NSFWService instance so NSFW_CONCURRENCY
+// is enforced process-wide across single-image and batch handlers.
+func NewNSFWService(classifier nsfw.Classifier, c *cache.Cache, log *slog.Logger, concurrency int) *NSFWService {
+	return newNSFWService(classifier, c, log, concurrency)
+}
+
 // nsfwService couples a classifier with the per-source-URL prediction cache.
 type nsfwService struct {
 	classifier nsfw.Classifier

@@ -129,6 +129,10 @@ func parseSourceURL(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("url must use http or https")
 	}
 
+	if parsed.Hostname() == "" {
+		return nil, fmt.Errorf("url must include a hostname")
+	}
+
 	return parsed, nil
 }
 

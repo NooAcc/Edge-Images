@@ -132,3 +132,10 @@ func TestParseSetsNSFW(t *testing.T) {
 		t.Fatal("NSFW = false, want true")
 	}
 }
+
+func TestParseRejectsEmptyHostname(t *testing.T) {
+	t.Setenv("IMAGE_URL_ALLOWLIST", "")
+	if _, err := Parse("http:///foo.png", url.Values{}, config.PlatformConfig{}, allowlist.NewFromEnv()); err == nil {
+		t.Fatal("expected error for URL without hostname")
+	}
+}

@@ -124,3 +124,21 @@ func TestLoadBatchConcurrency(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadCacheZeroAndType(t *testing.T) {
+	clearNSFWEnv(t)
+	t.Setenv("CACHE_TYPE", "none")
+	t.Setenv("CACHE_MAX_MEMORY_MB", "0")
+	t.Setenv("CACHE_MAX_DISK_GB", "0")
+
+	cfg := Load()
+	if cfg.Cache.Type != "none" {
+		t.Fatalf("Cache.Type = %q, want none", cfg.Cache.Type)
+	}
+	if cfg.Cache.MaxMemoryMB != 0 {
+		t.Fatalf("Cache.MaxMemoryMB = %d, want 0", cfg.Cache.MaxMemoryMB)
+	}
+	if cfg.Cache.MaxDiskGB != 0 {
+		t.Fatalf("Cache.MaxDiskGB = %d, want 0", cfg.Cache.MaxDiskGB)
+	}
+}
