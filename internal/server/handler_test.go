@@ -290,3 +290,37 @@ func TestHandlerNSFWProcessingFallback(t *testing.T) {
 		t.Fatalf("classifier calls = %d, want 1", fake.Calls())
 	}
 }
+
+func TestExtractSourceURLNoDoubleDecode(t *testing.T) {
+	cases := []struct {
+		name      string
+		sourceURL string
+	}{
+		{"plain", "https://example.com/photo.jpg"},
+		{"encoded_space", "https://example.com/my%20photo.jpg"},
+		{"presigned_s3", "https://bucket.s3.amazonaws.com/a%2Fb.jpg?X-Amz-Signature=abc%2Bdef%3D&foo=1%262"},
+		{"utf8_percent", "https://example.com/%E5%9B%BE%E7%89%87.jpg"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/media/"+url.PathEscape(tc.sourceURL)+"?width=800", nil)
+			got := extractSourceURL(req)
+			if got != tc.sourceURL {
+				t.Fatalf("extractSourceURL = %q, want %q", got, tc.sourceURL)
+			}
+		})
+	}
+}
+
+func TestVideoExtensionsCaseInsensitive(t *testing.T) {
+	for _, u := range []string{
+		"https://example.com/clip.mp4",
+		"https://example.com/clip.MP4",
+		"https://example.com/clip.WebM?token=1",
+	} {
+		if !videoExtensions.MatchString(u) {
+			t.Errorf("videoExtensions should match %q", u)
+		}
+	}
+}

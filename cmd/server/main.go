@@ -58,7 +58,7 @@ func main() {
 	}
 
 	al := allowlist.NewFromEnv()
-	f := fetcher.New(log)
+	f := fetcher.New(log).WithAllowlist(al)
 
 	var classifier nsfw.Classifier
 	if cfg.NSFW.DisabledReason != "" {
@@ -125,7 +125,7 @@ func main() {
 		Addr:         ":" + port,
 		Handler:      mux,
 		ReadTimeout:  60 * time.Second,
-		WriteTimeout: 60 * time.Second,
+		WriteTimeout: 180 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
 

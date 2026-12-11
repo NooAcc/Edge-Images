@@ -25,7 +25,7 @@ const (
 	mediaRoute    = "/api/media/"
 )
 
-var videoExtensions = regexp.MustCompile(`\.(mp4|webm)(\?.*)?$`)
+var videoExtensions = regexp.MustCompile(`(?i)\.(mp4|webm)(\?.*)?$`)
 
 type Handler struct {
 	cfg   config.PlatformConfig
@@ -345,11 +345,13 @@ func (h *Handler) handleMetadata(w http.ResponseWriter, p *params.Params, isVide
 		// Check source cache first — a prior image processing request may have cached the full source bytes
 		var sourceBuffer []byte
 		var sourceContentType string
+		var sourceSize int64
 		if h.cache != nil {
 			sourceKey := cache.BuildCacheKey("source", p.URL)
 			if entry, found := h.cache.Get(sourceKey); found {
 				sourceBuffer = entry.Buffer
 				sourceContentType = entry.ContentType
+				sourceSize = int64(len(sourceBuffer))
 			}
 		}
 
@@ -365,6 +367,10 @@ func (h *Handler) handleMetadata(w http.ResponseWriter, p *params.Params, isVide
 			}
 			sourceBuffer = result.Buffer
 			sourceContentType = result.ContentType
+			sourceSize = result.SourceSize
+			if sourceSize == 0 {
+				sourceSize = int64(len(sourceBuffer))
+			}
 		}
 
 		meta, err := processor.ProbeImageMetadata(sourceBuffer, log)
@@ -382,6 +388,7 @@ func (h *Handler) handleMetadata(w http.ResponseWriter, p *params.Params, isVide
 				}
 				sourceBuffer = fullResult.Buffer
 				sourceContentType = fullResult.ContentType
+				sourceSize = int64(len(sourceBuffer))
 				if h.cache != nil {
 					sourceKey := cache.BuildCacheKey("source", p.URL)
 					h.cache.Set(sourceKey, &cache.Entry{
@@ -405,7 +412,7 @@ func (h *Handler) handleMetadata(w http.ResponseWriter, p *params.Params, isVide
 				return
 			}
 		}
-		meta.SourceSize = int64(len(sourceBuffer))
+		meta.SourceSize = sourceSize
 		meta.SourceContentType = sourceContentType
 
 		data = map[string]interface{}{
@@ -436,7 +443,10 @@ func (h *Handler) handleMetadata(w http.ResponseWriter, p *params.Params, isVide
 }
 
 func extractSourceURL(r *http.Request) string {
-	path := r.URL.Path
+	// Use EscapedPath (raw percent-encoded path) rather than r.URL.Path so that
+	// percent-encoded sequences inside the source URL (e.g. %20, S3 signatures)
+	// are decoded only once instead of being double-decoded.
+	path := r.URL.EscapedPath()
 	if strings.HasPrefix(path, mediaRoute) {
 		encoded := path[len(mediaRoute):]
 		if encoded == "" {

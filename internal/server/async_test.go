@@ -165,3 +165,33 @@ func TestAsyncBatchRejectsURLAndBase64Together(t *testing.T) {
 		t.Fatalf("body = %s, want mention of mutual exclusion", rec.Body.String())
 	}
 }
+
+func TestValidateCallbackURL(t *testing.T) {
+	t.Setenv("CALLBACK_ALLOW_PRIVATE", "")
+
+	rejected := []string{
+		"",
+		"ftp://example.com/cb",
+		"http://",
+		"http://localhost:8080/cb",
+		"http://127.0.0.1/cb",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/cb",
+		"http://192.168.1.1/cb",
+		"http://[::1]/cb",
+	}
+	for _, u := range rejected {
+		if err := validateCallbackURL(u); err == nil {
+			t.Errorf("validateCallbackURL(%q) = nil, want error", u)
+		}
+	}
+
+	if err := validateCallbackURL("https://api.example.com/webhook"); err != nil {
+		t.Errorf("validateCallbackURL(public) unexpected error: %v", err)
+	}
+
+	t.Setenv("CALLBACK_ALLOW_PRIVATE", "true")
+	if err := validateCallbackURL("http://127.0.0.1:8080/cb"); err != nil {
+		t.Errorf("validateCallbackURL(private allowed) unexpected error: %v", err)
+	}
+}

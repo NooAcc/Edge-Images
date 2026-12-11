@@ -6,7 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"strings"
 	"time"
 
 	"edge-image/internal/allowlist"
@@ -86,8 +90,8 @@ func (h *AsyncBatchHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(req.CallbackURL) < 8 || (req.CallbackURL[:7] != "http://" && req.CallbackURL[:8] != "https://") {
-		sendJSON(w, http.StatusBadRequest, map[string]string{"error": "callbackUrl must be a valid http/https URL"})
+	if err := validateCallbackURL(req.CallbackURL); err != nil {
+		sendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -162,7 +166,13 @@ func (h *AsyncBatchHandler) sendCallback(callbackURL string, payload callbackPay
 		return
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		// Do not follow redirects on webhook callbacks to prevent SSRF via redirect.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
 	// Retry up to 3 times with exponential backoff
 	for attempt := 0; attempt < 3; attempt++ {
@@ -196,4 +206,27 @@ func (h *AsyncBatchHandler) sendCallback(callbackURL string, payload callbackPay
 	}
 
 	log.Error("asyncBatch.callback.all_retries_failed", "jobId", payload.JobID, "callbackUrl", callbackURL)
+}
+
+func validateCallbackURL(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+		return fmt.Errorf("callbackUrl must be a valid http/https URL")
+	}
+
+	if strings.EqualFold(os.Getenv("CALLBACK_ALLOW_PRIVATE"), "true") {
+		return nil
+	}
+
+	host := strings.ToLower(parsed.Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return fmt.Errorf("callbackUrl host is not allowed")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+			ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			return fmt.Errorf("callbackUrl host is not allowed")
+		}
+	}
+	return nil
 }

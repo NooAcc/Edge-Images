@@ -2,6 +2,7 @@ package fetcher
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"edge-image/internal/allowlist"
 )
 
 const (
@@ -19,6 +22,7 @@ const (
 	VideoRangeSize    = 512 * 1024
 	VideoTimeout      = 30 * time.Second
 	VideoFullTimeout  = 120 * time.Second
+	VideoFullMaxBytes = 200 * 1024 * 1024
 )
 
 var retryDelays = []time.Duration{500 * time.Millisecond, 1 * time.Second, 2 * time.Second}
@@ -37,27 +41,43 @@ type Fetcher struct {
 	client   *http.Client
 	log      *slog.Logger
 	maxBytes int64
+	al       *allowlist.Allowlist
 }
 
 func New(log *slog.Logger) *Fetcher {
-	return &Fetcher{
-		client: &http.Client{
-			Timeout: DefaultTimeout,
-			Transport: &http.Transport{
-				MaxIdleConns:        100,
-				MaxIdleConnsPerHost: 10,
-				IdleConnTimeout:     90 * time.Second,
-			},
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return fmt.Errorf("too many redirects")
-				}
-				return nil
-			},
-		},
+	f := &Fetcher{
 		log:      log,
 		maxBytes: DefaultMaxBytes,
 	}
+	f.client = &http.Client{
+		// Do not set Client.Timeout here: per-request timeouts (20s / 30s / 120s)
+		// are enforced via context.WithTimeout in fetchOnce.
+		Transport: &http.Transport{
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 10,
+			IdleConnTimeout:     90 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return &FetchError{Message: "too many redirects", Retryable: false}
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return &FetchError{Message: "redirect target must use http or https", Retryable: false}
+			}
+			if f.al != nil && !f.al.IsAllowed(req.URL.Hostname()) {
+				return &FetchError{Message: "redirect target host is not allowed by IMAGE_URL_ALLOWLIST", Retryable: false}
+			}
+			return nil
+		},
+	}
+	return f
+}
+
+// WithAllowlist configures the fetcher to enforce IMAGE_URL_ALLOWLIST on HTTP
+// redirect targets as well.
+func (f *Fetcher) WithAllowlist(al *allowlist.Allowlist) *Fetcher {
+	f.al = al
+	return f
 }
 
 func (f *Fetcher) FetchImage(url string) (*Result, error) {
@@ -75,7 +95,7 @@ func (f *Fetcher) FetchVideoRange(url string) (*Result, error) {
 }
 
 func (f *Fetcher) FetchVideoFull(url string) (*Result, error) {
-	return f.fetchWithRetry(url, "", VideoFullTimeout, 0)
+	return f.fetchWithRetry(url, "", VideoFullTimeout, VideoFullMaxBytes)
 }
 
 func (f *Fetcher) fetchWithRetry(url, rangeHeader string, timeout time.Duration, maxBytes int64) (*Result, error) {
@@ -119,6 +139,10 @@ func (f *Fetcher) fetchOnce(url, rangeHeader string, timeout time.Duration, maxB
 
 	resp, err := f.client.Do(req)
 	if err != nil {
+		var fe *FetchError
+		if errors.As(err, &fe) {
+			return nil, fe
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, &FetchError{Message: "fetch timed out", Retryable: true}
 		}
@@ -130,10 +154,11 @@ func (f *Fetcher) fetchOnce(url, rangeHeader string, timeout time.Duration, maxB
 		return nil, fe
 	}
 
+	isRange := rangeHeader != ""
 	contentType := parseContentType(resp.Header.Get("Content-Type"))
-	sourceSize := parseSourceSize(resp.Header, rangeHeader != "")
+	sourceSize := parseSourceSize(resp.Header, isRange)
 
-	if maxBytes > 0 {
+	if !isRange && maxBytes > 0 {
 		if cl := resp.Header.Get("Content-Length"); cl != "" {
 			if size, err := strconv.ParseInt(cl, 10, 64); err == nil && size > maxBytes {
 				return nil, &FetchError{Message: fmt.Sprintf("source exceeds %d bytes", maxBytes)}
@@ -141,7 +166,18 @@ func (f *Fetcher) fetchOnce(url, rangeHeader string, timeout time.Duration, maxB
 		}
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	var reader io.Reader = resp.Body
+	if maxBytes > 0 {
+		if isRange {
+			// If an origin ignores the Range header and responds with 200 OK,
+			// read only the requested prefix rather than failing or OOMing.
+			reader = io.LimitReader(resp.Body, maxBytes)
+		} else {
+			reader = io.LimitReader(resp.Body, maxBytes+1)
+		}
+	}
+
+	body, err := io.ReadAll(reader)
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			return nil, &FetchError{Message: "body read timed out", Retryable: true}
@@ -149,12 +185,12 @@ func (f *Fetcher) fetchOnce(url, rangeHeader string, timeout time.Duration, maxB
 		return nil, &FetchError{Message: "body read failed", Retryable: true}
 	}
 
-	if maxBytes > 0 && int64(len(body)) > maxBytes {
+	if !isRange && maxBytes > 0 && int64(len(body)) > maxBytes {
 		return nil, &FetchError{Message: fmt.Sprintf("source exceeds %d bytes", maxBytes)}
 	}
 
 	// For full downloads (no range header), verify completeness
-	if rangeHeader == "" {
+	if !isRange {
 		if cl := resp.Header.Get("Content-Length"); cl != "" {
 			expected, err := strconv.ParseInt(cl, 10, 64)
 			if err == nil && expected > 0 && int64(len(body)) != expected {
@@ -163,6 +199,9 @@ func (f *Fetcher) fetchOnce(url, rangeHeader string, timeout time.Duration, maxB
 					Retryable: true,
 				}
 			}
+		}
+		if sourceSize == 0 {
+			sourceSize = int64(len(body))
 		}
 	}
 

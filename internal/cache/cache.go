@@ -57,8 +57,18 @@ type Cache struct {
 	maxBytes int64
 	log      *slog.Logger
 
+	diskMu  [64]sync.RWMutex
 	done    chan struct{}
 	closeWg sync.WaitGroup
+}
+
+func (c *Cache) keyLock(key string) *sync.RWMutex {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return &c.diskMu[h%uint32(len(c.diskMu))]
 }
 
 // ---------------------------------------------------------------------------
@@ -95,6 +105,7 @@ func New(maxMemoryMB, maxDiskGB int, basePath string, log *slog.Logger) (*Cache,
 		c.maxBytes = int64(maxDiskGB) * 1024 * 1024 * 1024
 
 		if err := c.initDisk(); err != nil {
+			c.maxBytes = 0
 			log.Error("cache: disk init failed, disabling disk tier", "error", err)
 		} else {
 			diskEnabled = true
@@ -133,16 +144,18 @@ func (c *Cache) Get(key string) (*Entry, bool) {
 		return nil, false
 	}
 
+	mu := c.keyLock(key)
+	mu.RLock()
 	dataPath := c.buildFilePath(key)
 	buffer, err := os.ReadFile(dataPath)
 	if err != nil {
+		mu.RUnlock()
 		return nil, false
 	}
-
 	ct := c.readMeta(key)
-
 	// Update mtime so cleanup sees this as recently used
 	_ = os.Chtimes(dataPath, time.Now(), time.Now())
+	mu.RUnlock()
 
 	result := &Entry{
 		Buffer:      buffer,
@@ -168,6 +181,10 @@ func (c *Cache) Set(key string, entry *Entry) {
 		return
 	}
 
+	mu := c.keyLock(key)
+	mu.Lock()
+	defer mu.Unlock()
+
 	dataPath := c.buildFilePath(key)
 
 	// Ensure parent directory exists
@@ -177,14 +194,18 @@ func (c *Cache) Set(key string, entry *Entry) {
 		return
 	}
 
-	// Write data file
-	if err := os.WriteFile(dataPath, entry.Buffer, 0644); err != nil {
-		c.log.Warn("cache: file write failed", "key", key, "error", err)
+	// Write sidecar metadata before atomically publishing the data file so
+	// concurrent readers that see dataPath always see its metadata too.
+	if err := c.writeMeta(key, entry.ContentType); err != nil {
+		c.log.Warn("cache: meta write failed", "key", key, "error", err)
 		return
 	}
 
-	// Write sidecar metadata
-	c.writeMeta(key, entry.ContentType)
+	// Write data file atomically via temp file + rename
+	if err := writeFileAtomic(dataPath, entry.Buffer); err != nil {
+		c.log.Warn("cache: file write failed", "key", key, "error", err)
+		return
+	}
 
 	c.log.Info("cache: disk write", "key", key, "bytes", len(entry.Buffer), "path", dataPath)
 }
@@ -214,7 +235,7 @@ func (c *Cache) GetStats() (diskEntries int64, diskSize int64, err error) {
 		if walkErr != nil {
 			return nil // skip inaccessible entries
 		}
-		if d.IsDir() || filepath.Ext(path) == metaExt {
+		if d.IsDir() || filepath.Ext(path) == metaExt || strings.HasPrefix(d.Name(), ".tmp-") {
 			return nil
 		}
 		info, err := d.Info()
@@ -284,13 +305,41 @@ func (c *Cache) readMeta(key string) string {
 	return m.ContentType
 }
 
-// writeMeta writes the content type to the .meta sidecar file.
-func (c *Cache) writeMeta(key string, contentType string) {
+// writeMeta writes the content type to the .meta sidecar file atomically.
+func (c *Cache) writeMeta(key string, contentType string) error {
 	mp := c.metaPath(key)
 	data, _ := json.Marshal(metaFile{ContentType: contentType})
-	if err := os.WriteFile(mp, data, 0644); err != nil {
-		c.log.Warn("cache: meta write failed", "key", key, "error", err)
+	return writeFileAtomic(mp, data)
+}
+
+// writeFileAtomic writes data to a temporary file in the same directory and
+// renames it into place so concurrent readers never observe partial writes.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
 	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = os.Remove(tmpPath)
+	}
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	_ = os.Chmod(tmpPath, 0644)
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 // deleteEntry removes a cached file and its sidecar from the filesystem.
@@ -381,8 +430,8 @@ func (c *Cache) collectFiles() ([]fileEntry, int64, error) {
 		if d.IsDir() {
 			return nil
 		}
-		// Skip .meta sidecar files
-		if filepath.Ext(path) == metaExt {
+		// Skip .meta sidecar files and in-flight atomic temp files
+		if filepath.Ext(path) == metaExt || strings.HasPrefix(d.Name(), ".tmp-") {
 			return nil
 		}
 
